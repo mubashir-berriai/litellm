@@ -6,6 +6,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import os
 import time
 from collections import UserDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Container, Mapping, MutableMapping, Sequence
@@ -19,11 +20,16 @@ from typing import TYPE_CHECKING, Final, Generic, ParamSpec, Protocol, TypeAlias
 
 from mcp.shared.exceptions import MCPError
 from mcp.types import CacheableResult
-from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter
 from typing_extensions import Self
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.mcp_client.client import (
+    MCPToolListingSessionLimitError,
+    ToolListingSession,
+    ToolListingSessionLeaseCoordinator,
+)
 from litellm.proxy.mcp_server.auth_profiles import profile_secrets_digest
 from litellm.proxy.mcp_server.lens import BuiltinLensServer
 from litellm.proxy.mcp_server.policy_freshness import validated_listing
@@ -32,7 +38,6 @@ from litellm.proxy.mcp_server.result_conversion import age_freshness, aggregate_
 if TYPE_CHECKING:
     from mcp.types import ListToolsResult, PaginatedRequestParams, PaginatedResult
 
-    from litellm.mcp_client.client import ToolListingSessionLeaseCoordinator
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.mcp_server.contracts import CatalogListRequest, CatalogListResult, OperationContext
     from litellm.proxy.mcp_server.db import OAuthCredentialPayload
@@ -669,12 +674,14 @@ async def paginate_catalog(
     server_ids: tuple[str, ...],
     fetch: Callable[[str, str | None], Awaitable[_Page]],
     now: int,
+    session_fetch: Callable[[str, str | None, ToolListingSession], Awaitable[_Page]] | None = None,
+    retention_owner_scope: str | None = None,
 ) -> tuple[tuple[_Page, ...], str | None, Mapping[str, JsonValue]]:
     from mcp.shared.exceptions import MCPError
     from mcp.types import INVALID_PARAMS
     from pydantic import ValidationError
 
-    from litellm.constants import MCP_TOOL_LISTING_MAX_PAGES
+    from litellm.constants import MCP_TOOL_LISTING_CURSOR_TTL_SECONDS, MCP_TOOL_LISTING_MAX_PAGES
     from litellm.proxy.mcp_server.faults.list_outcomes import SERVER_OUTCOMES_META_KEY
     from litellm.proxy.mcp_server.outbound_credentials.result import Error
     from litellm.proxy.mcp_server.state_tokens import open_state, seal_state
@@ -685,7 +692,7 @@ async def paginate_catalog(
         state = _ListingState(
             caller_scope=caller_scope,
             snapshot=snapshot,
-            expires_at=now + 600,
+            expires_at=now + MCP_TOOL_LISTING_CURSOR_TTL_SECONDS,
             positions=tuple(_UpstreamPosition(server_id=server_id) for server_id in ordered),
         )
     else:
@@ -704,10 +711,24 @@ async def paginate_catalog(
         ):
             raise MCPError(code=INVALID_PARAMS, message="Pagination scope or snapshot changed; start a fresh listing")
 
-    async def advance(position: _UpstreamPosition) -> tuple[_UpstreamPosition, _Page | None]:
+    async def advance(
+        position: _UpstreamPosition,
+    ) -> tuple[_UpstreamPosition, _Page | None, ToolListingSession | None]:
         if position.complete:
-            return position, None
-        result: Final = await fetch(position.server_id, position.cursor)
+            return position, None, None
+        remaining_ttl: Final = max(0.0, float(state.expires_at - now))
+        listing_session: Final = ToolListingSession(
+            position.session_id,
+            position.protocol_version,
+            owner_scope=retention_owner_scope if retention_owner_scope is not None else caller_scope,
+            ttl_seconds=remaining_ttl,
+            lease_coordinator=_runtime_listing_session_lease_coordinator(),
+        )
+        result: Final = (
+            await session_fetch(position.server_id, position.cursor, listing_session)
+            if session_fetch is not None
+            else await fetch(position.server_id, position.cursor)
+        )
         if _page_has_failure(result, SERVER_OUTCOMES_META_KEY):
             return (
                 _UpstreamPosition(
@@ -719,6 +740,7 @@ async def paginate_catalog(
                     seen=position.seen,
                 ),
                 result,
+                listing_session,
             )
         revision: Final = (result.meta or {}).get("revision")
         available_revision: Final = revision if isinstance(revision, (str, int)) else None
@@ -741,8 +763,11 @@ async def paginate_catalog(
                 complete=following is None,
                 revision=available_revision,
                 seen=position.seen + ((fingerprint,) if fingerprint is not None else ()),
+                session_id=listing_session.session_id,
+                protocol_version=listing_session.protocol_version if listing_session.session_id is not None else None,
             ),
             result,
+            None,
         )
 
     started: Final = time.monotonic()
@@ -757,7 +782,7 @@ async def paginate_catalog(
     elapsed: Final = time.monotonic() - started
     pages: Final = tuple(
         age_freshness(result, elapsed) if isinstance(result, CacheableResult) else result
-        for _, result in results
+        for _, result, _ in results
         if result is not None
     )
     page_outcomes: Final = (
@@ -769,7 +794,7 @@ async def paginate_catalog(
     }
     following_state: Final = state.model_copy(
         update={
-            "positions": tuple(position for position, _ in results),
+            "positions": tuple(position for position, _, _ in results),
             "failures": failures,
         }
     )
@@ -779,10 +804,13 @@ async def paginate_catalog(
         and all(position.failed for position in following_state.positions)
     ):
         raise MCPError(code=INVALID_PARAMS, message="Upstream continuation failed; start a fresh listing")
+    _release_abandoned_sessions(
+        results, max_delay=max(0.0, float(state.expires_at - now) - elapsed) if cursor is not None else 0.0
+    )
     next_cursor: str | None = None
     if any(not position.complete for position in following_state.positions):
         sealed: Final = seal_state(
-            _JSON_VALUE.validate_json(following_state.model_dump_json()),
+            _JSON_VALUE.validate_json(following_state.model_dump_json(exclude_none=True)),
             purpose=purpose,
             expires_at=following_state.expires_at,
             now=now,
@@ -801,6 +829,8 @@ async def list_tools_page(
     server_ids: tuple[str, ...],
     fetch: Callable[[str, str | None], Awaitable[ListToolsResult]],
     now: int,
+    session_fetch: Callable[[str, str | None, ToolListingSession], Awaitable[ListToolsResult]] | None = None,
+    retention_owner_scope: str | None = None,
 ) -> ListToolsResult:
     from mcp.types import ListToolsResult
 
@@ -814,6 +844,8 @@ async def list_tools_page(
         server_ids=server_ids,
         fetch=fetch,
         now=now,
+        session_fetch=session_fetch,
+        retention_owner_scope=retention_owner_scope,
     )
     return ListToolsResult(
         tools=list(chain.from_iterable(page.tools for page in pages)),
@@ -835,6 +867,8 @@ class _UpstreamPosition(BaseModel):
     failed: bool = False
     revision: str | int | None = None
     seen: tuple[str, ...] = ()
+    session_id: str | None = Field(default=None, repr=False)
+    protocol_version: str | None = None
 
 
 class _ListingState(BaseModel):
@@ -941,6 +975,7 @@ async def get_filtered_server_tools(
     record_listing: bool = False,
     listing_updates: ExitStack | None = None,
     use_tool_list_cache: bool = True,
+    listing_session: ToolListingSession | None = None,
 ) -> tuple[ListToolsResult, ServerOutcome]:
     from mcp.types import ListToolsResult
 
@@ -990,6 +1025,14 @@ async def get_filtered_server_tools(
                 )
             )
         else:
+            if listing_session is not None:
+                listing_session.set_owner_scope(
+                    _retention_owner_scope(
+                        context,
+                        server_auth_header=server_auth_header,
+                        extra_headers=extra_headers,
+                    )
+                )
             page = await global_mcp_server_manager.get_tools_page(
                 server=server,
                 mcp_auth_header=server_auth_header,
@@ -1001,6 +1044,7 @@ async def get_filtered_server_tools(
                 oauth2_headers=oauth2_headers,
                 proxy_logging_obj=proxy_logging_obj,
                 params=params,
+                listing_session=listing_session,
                 catalog_auth_header=catalog_auth_header,
                 record_listing=False,
                 listing_updates=listing_updates,
@@ -1058,6 +1102,8 @@ async def get_filtered_server_tools(
         outcome: Final = classify_list_exception(e)
         challenge_rejected_credential(server, outcome, allowed_mcp_servers, e)
         return ListToolsResult(tools=[]), outcome
+    except MCPToolListingSessionLimitError:
+        raise
     except Exception as e:
         verbose_logger.exception("Error getting tools from server %s: %s", server.name, e)
         return ListToolsResult(tools=[]), classify_list_exception(e)
@@ -1151,6 +1197,14 @@ class _RedisToolListingSessionLeaseCoordinator:
             return 0.0
         _, score = top[0]
         return float(score)
+
+
+def _release_abandoned_sessions(
+    results: Sequence[tuple[object, object, ToolListingSession | None]], *, max_delay: float
+) -> None:
+    for _, _, abandoned in results:
+        if abandoned is not None:
+            abandoned.release_retained(min(abandoned.final_page_retry_window_seconds, max_delay))
 
 
 def _runtime_listing_session_lease_coordinator() -> ToolListingSessionLeaseCoordinator | None:
@@ -1257,7 +1311,6 @@ async def aggregate_gateway_tools(
     from mcp.types import ListToolsResult, PaginatedRequestParams
     from pydantic import TypeAdapter
 
-    from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
     from litellm.proxy.mcp_server.faults.list_outcomes import (
         SERVER_OUTCOMES_META_KEY,
         AggregateToolListing,
@@ -1273,9 +1326,11 @@ async def aggregate_gateway_tools(
     async with global_mcp_server_manager.catalog.operation() as snapshot:
         servers: Final = {server.server_id: server for server in allowed}
         listing_updates: Final = ExitStack()
-        rejections: Final[list[ProxyRateLimitError]] = []  # mutable-ok: concurrent fetches share first-page errors
+        rejections: Final[list[Exception]] = []  # mutable-ok: concurrent fetches share first-page errors
 
-        async def fetch(server_id: str, cursor: str | None) -> ListToolsResult:
+        async def fetch(
+            server_id: str, cursor: str | None, listing_session: ToolListingSession | None = None
+        ) -> ListToolsResult:
             if enforce_rate_limits:
                 error: Final = await _mcp_server_rate_limit_rejection(servers[server_id], context.user_api_key_auth)
                 if error is not None:
@@ -1292,16 +1347,32 @@ async def aggregate_gateway_tools(
                             }
                         },
                     )
-            result, outcome = await get_filtered_server_tools(
-                servers[server_id],
-                context=context,
-                allowed_mcp_servers=allowed,
-                prefetched_oauth_creds=prefetched,
-                params=PaginatedRequestParams(cursor=cursor),
-                record_listing=record_listing,
-                listing_updates=listing_updates,
-                use_tool_list_cache=use_tool_list_cache,
-            )
+            try:
+                result, outcome = await get_filtered_server_tools(
+                    servers[server_id],
+                    context=context,
+                    allowed_mcp_servers=allowed,
+                    prefetched_oauth_creds=prefetched,
+                    params=PaginatedRequestParams(cursor=cursor),
+                    listing_session=listing_session,
+                    record_listing=record_listing,
+                    listing_updates=listing_updates,
+                    use_tool_list_cache=use_tool_list_cache,
+                )
+            except MCPToolListingSessionLimitError as limit_error:
+                if cursor is not None:
+                    raise
+                rejections.append(limit_error)
+                return ListToolsResult(
+                    tools=[],
+                    _meta={
+                        SERVER_OUTCOMES_META_KEY: {
+                            _aggregate_server_key(servers[server_id]): classify_list_exception(limit_error).model_dump(
+                                mode="json"
+                            )
+                        }
+                    },
+                )
             return result.model_copy(
                 update={
                     "meta": {
@@ -1319,6 +1390,8 @@ async def aggregate_gateway_tools(
             snapshot=snapshot.identity,
             server_ids=tuple(servers),
             fetch=fetch,
+            session_fetch=fetch if os.getenv("LITELLM_SALT_KEY") else None,
+            retention_owner_scope=_retention_owner_scope(context),
             now=int(time.time()),
         )
         if params.cursor is None and servers and len(rejections) == len(servers):
