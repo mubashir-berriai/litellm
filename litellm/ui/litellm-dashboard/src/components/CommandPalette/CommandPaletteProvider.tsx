@@ -26,7 +26,7 @@ export function useCommandPalette(): CommandPaletteContextValue {
   return context;
 }
 
-export function CommandPaletteProvider({ children }: { children: ReactNode }) {
+export function CommandPaletteProvider({ children, enabled = true }: { children: ReactNode; enabled?: boolean }) {
   const [open, setOpenState] = useState(false);
   const [hintSeen, setHintSeen] = useStoredValue(COMMAND_PALETTE_HINT_KEY);
   const [hintDismissedInMemory, setHintDismissedInMemory] = useState(false);
@@ -48,6 +48,7 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
   const shouldShowHint = !hintSeen && !hintDismissedInMemory && !open;
 
   const hotkeyOptions = {
+    enabled,
     enableOnFormTags: true,
     preventDefault: true,
     useKey: true,
@@ -58,8 +59,8 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
   return (
     <CommandPaletteContext.Provider value={value}>
       {children}
-      <CommandPalette open={open} setOpen={setOpen} />
-      {shouldShowHint && <CommandPaletteHint scope={scope} onDismiss={markHintSeen} />}
+      {enabled && <CommandPalette open={open} setOpen={setOpen} />}
+      {enabled && shouldShowHint && <CommandPaletteHint scope={scope} onDismiss={markHintSeen} />}
     </CommandPaletteContext.Provider>
   );
 }
