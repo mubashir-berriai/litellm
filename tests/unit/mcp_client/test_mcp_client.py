@@ -4102,3 +4102,93 @@ async def test_stdio_session_that_cancels_itself_keeps_its_cancellation_message(
         await _await_stdio_session(session_whose_cleanup_times_out())
 
     assert cancellation.value.args == (SESSION_CLEANUP_TIMEOUT_MESSAGE,)
+
+
+@pytest.mark.asyncio
+async def test_listing_session_tracker_enforces_owner_and_total_caps() -> None:
+    from functools import partial
+
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    loop: Final = asyncio.get_running_loop()
+    tracker: Final = _ToolListingSessionTracker(loop, max_per_owner=1, max_total=2)
+    terminated: list[str] = []
+
+    async def terminate(sid: str) -> None:
+        terminated.append(sid)
+
+    assert tracker.try_retain(("https://s", "sid-1"), ("owner-a", "https://s"), 600.0, partial(terminate, "sid-1"))
+    assert not tracker.try_retain(("https://s", "sid-2"), ("owner-a", "https://s"), 600.0, partial(terminate, "sid-2"))
+    assert tracker.eviction_candidates(("owner-a", "https://s")) == (("https://s", "sid-1"),)
+    assert tracker.try_retain(("https://s", "sid-3"), ("owner-b", "https://s"), 600.0, partial(terminate, "sid-3"))
+    assert not tracker.try_retain(("https://s", "sid-4"), ("owner-c", "https://s"), 600.0, partial(terminate, "sid-4"))
+    assert tracker.eviction_candidates(("owner-c", "https://s")) == (("https://s", "sid-1"), ("https://s", "sid-3"))
+
+    tracker.discard(("https://s", "sid-1"))
+    tracker.discard(("https://s", "sid-3"))
+    assert terminated == []
+
+
+@pytest.mark.asyncio
+async def test_listing_session_tracker_expire_in_never_extends_earlier_deadline() -> None:
+    from functools import partial
+
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    loop: Final = asyncio.get_running_loop()
+    tracker: Final = _ToolListingSessionTracker(loop, max_per_owner=4, max_total=4)
+    terminated: list[str] = []
+
+    async def terminate(sid: str) -> None:
+        terminated.append(sid)
+
+    key: Final = ("https://s", "sid-1")
+    owner: Final = ("owner-a", "https://s")
+    assert tracker.try_retain(key, owner, 5.0, partial(terminate, "sid-1"))
+    initial_timer = tracker._entries[key].timer
+    assert initial_timer is not None
+    initial_when = initial_timer.when()
+
+    tracker.expire_in(key, 60.0)
+    assert tracker._entries[key].timer is initial_timer
+    assert tracker._entries[key].timer.when() == initial_when
+
+    tracker.expire_in(key, 1.0)
+    shortened = tracker._entries[key].timer
+    assert shortened is not None
+    assert shortened is not initial_timer
+    assert initial_timer.cancelled()
+    assert shortened.when() < initial_when
+
+    tracker.expire_in(key, 0.0)
+    await asyncio.gather(*list(tracker._pending_cleanups))
+    assert terminated == ["sid-1"]
+    assert not tracker.is_retained_or_active(key)
+
+
+@pytest.mark.asyncio
+async def test_listing_session_tracker_pauses_expiration_while_active() -> None:
+    from functools import partial
+
+    from litellm.mcp_client.client import _ToolListingSessionTracker
+
+    loop: Final = asyncio.get_running_loop()
+    tracker: Final = _ToolListingSessionTracker(loop, max_per_owner=4, max_total=4)
+    terminated: list[str] = []
+
+    async def terminate(sid: str) -> None:
+        terminated.append(sid)
+
+    key: Final = ("https://s", "sid-active")
+    owner: Final = ("owner-a", "https://s")
+    assert tracker.try_retain(key, owner, 30.0, partial(terminate, "sid-active"))
+    tracker.pause_expiration(key)
+    assert tracker.is_active(key)
+    tracker._on_expired(key)
+    assert terminated == []
+
+    assert tracker.try_retain(key, owner, 600.0, partial(terminate, "sid-active"), preserve_delay=True)
+    assert tracker._entries[key].pending_delay == 600.0
+    tracker.release_active(key)
+    assert not tracker.is_active(key)
+    tracker.discard(key)
