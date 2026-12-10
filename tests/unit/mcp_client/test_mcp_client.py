@@ -4192,3 +4192,43 @@ async def test_listing_session_tracker_pauses_expiration_while_active() -> None:
     tracker.release_active(key)
     assert not tracker.is_active(key)
     tracker.discard(key)
+
+
+@pytest.mark.asyncio
+async def test_tool_listing_session_retention_and_response_capture() -> None:
+    from litellm.mcp_client.client import ToolListingSession, _should_preserve_continuation_on_error
+
+    session: Final = ToolListingSession(ttl_seconds=600.0, final_page_retry_window_seconds=30.0)
+    assert session.headers == {}
+    assert not session.reattaching
+
+    await session.observe_response(httpx2.Response(500, headers={"mcp-session-id": "ignored-error-sid"}))
+    assert session.session_id is None
+
+    await session.observe_response(httpx2.Response(200, headers={"mcp-session-id": "sid-ok"}))
+    assert session.session_id == "sid-ok"
+    session.mark_initialized("2025-03-26")
+    assert session.headers == {"Mcp-Session-Id": "sid-ok", "MCP-Protocol-Version": "2025-03-26"}
+
+    session.retain_for_page(had_cursor=False, has_next_cursor=True)
+    assert session.retention_seconds == 600.0
+    assert session.requires_retention
+
+    session.retain_for_page(had_cursor=True, has_next_cursor=False)
+    assert session.retention_seconds == 30.0
+    assert not session.requires_retention
+
+    session.retain_for_page(had_cursor=False, has_next_cursor=False)
+    assert session.retention_seconds is None
+
+    reattached: Final = ToolListingSession(session_id="sid-ok", ttl_seconds=600.0)
+    reattached.stop_retaining(preserve_reattaching=True)
+    assert reattached.retention_seconds == 600.0
+    assert not reattached.requires_retention
+
+    req: Final = httpx2.Request("POST", "https://example.test/mcp")
+    not_found: Final = httpx2.HTTPStatusError("404", request=req, response=httpx2.Response(404, request=req))
+    server_err: Final = httpx2.HTTPStatusError("503", request=req, response=httpx2.Response(503, request=req))
+    assert not _should_preserve_continuation_on_error(not_found)
+    assert _should_preserve_continuation_on_error(server_err)
+    assert _should_preserve_continuation_on_error(asyncio.CancelledError())
